@@ -6,7 +6,7 @@ from accelerate.utils.operations import send_to_device
 import torch
 from tqdm import tqdm
 
-from brevitas.graph.calibrate import DisableEnableQuantization
+from ptq_interlayer.algorithms.quant_state import DisableEnableQuantization
 from ptq_interlayer.algorithms.quant_state import disable_return_quant_tensor
 from ptq_interlayer.algorithms.quant_state import restore_return_quant_tensor
 from ptq_interlayer.algorithms.qronos import Qronos
