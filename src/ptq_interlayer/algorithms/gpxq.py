@@ -16,9 +16,9 @@ from torch.fx import GraphModule as TorchGraphModule
 import torch.nn as nn
 
 from brevitas.fx import GraphModule
-from brevitas.graph.calibrate import disable_return_quant_tensor
-from brevitas.graph.calibrate import DisableEnableQuantization
-from brevitas.graph.calibrate import restore_return_quant_tensor
+from ptq_interlayer.algorithms.quant_state import disable_return_quant_tensor
+from ptq_interlayer.algorithms.quant_state import DisableEnableQuantization
+from ptq_interlayer.algorithms.quant_state import restore_return_quant_tensor
 from brevitas.graph.utils import is_conv_transposed
 from brevitas.graph.utils import is_quant_module
 from ptq_interlayer.algorithms.profiling import PhaseProfiler

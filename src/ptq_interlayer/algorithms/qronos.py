@@ -13,6 +13,7 @@ import unfoldNd
 import warnings
 
 from ptq_interlayer.algorithms.gpxq import SUPPORTED_CONV_OP
+from ptq_interlayer.algorithms.linalg import power_iteration
 from ptq_interlayer.algorithms.gpfq import GPFQ
 from brevitas.graph.utils import is_conv_transposed
 import brevitas.nn as qnn
@@ -118,7 +119,6 @@ class Qronos(GPFQ):
             raise StopFwdException
 
     def single_layer_update(self, percdamp: float = 1e-5, c: int = 1e4):
-        from brevitas.graph.magr import _power_iteration
         assert not self.layer.weight_quant.requires_quant_input, \
             "Error: Qronos does not support weight quantizers that require metadata from input quantizers."
         assert hasattr(self.layer, 'weight_orig'), \
@@ -192,7 +192,7 @@ class Qronos(GPFQ):
         damp = torch.zeros(self.groups, device='cpu')
         try:
             for group_index in range(self.groups):
-                damp[group_index] = percdamp * _power_iteration(self.H[group_index], 30)
+                damp[group_index] = percdamp * power_iteration(self.H[group_index], 30)
                 self.iH[group_index, diag, diag] += damp[group_index]
                 self.iH[group_index] = torch.linalg.cholesky(self.iH[group_index])
                 self.iH[group_index] = torch.cholesky_inverse(self.iH[group_index])

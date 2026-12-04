@@ -11,8 +11,8 @@ from torch import Tensor
 import torch.nn as nn
 import unfoldNd
 
-from brevitas.graph.calibrate import disable_return_quant_tensor
-from brevitas.graph.calibrate import restore_return_quant_tensor
+from ptq_interlayer.algorithms.quant_state import disable_return_quant_tensor
+from ptq_interlayer.algorithms.quant_state import restore_return_quant_tensor
 from ptq_interlayer.algorithms.gpxq import GPxQ
 from ptq_interlayer.algorithms.gpxq import gpxq_mode
 from ptq_interlayer.algorithms.gpxq import SUPPORTED_CONV_OP
