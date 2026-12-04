@@ -10,12 +10,10 @@ from transformers import AutoModelForCausalLM
 from transformers import AutoTokenizer
 
 from brevitas.export.inference.manager import quant_inference_mode
-from brevitas.graph.quantize import layerwise_quantize
 from brevitas.graph.utils import remove_weight_orig
 from brevitas_examples.common.accelerate_utils.accelerate import offload_model
 from brevitas_examples.common.accelerate_utils.accelerate import remove_hooks
-from brevitas_examples.common.generative.quantize import generate_quant_maps
-from brevitas_examples.common.generative.quantize import generate_quantizers
+from brevitas_examples.common.generative.quantize import quantize_model
 
 from ptq_interlayer.algorithms.apply import apply_gptaq
 from ptq_interlayer.algorithms.apply import apply_gptq
@@ -74,8 +72,9 @@ def create_parser():
 
 
 def build_quantized_model(model, args, dtype):
-    quantizers = call_with_supported_kwargs(
-        generate_quantizers,
+    model = call_with_supported_kwargs(
+        quantize_model,
+        model=model,
         dtype=dtype,
         weight_bit_width=args.weight_bit_width,
         weight_param_method='stats',
@@ -83,43 +82,22 @@ def build_quantized_model(model, args, dtype):
         weight_quant_type=args.weight_quant_type,
         weight_quant_granularity=args.weight_quant_granularity,
         weight_group_size=args.weight_group_size,
-        weight_group_dim=None,
-        weight_narrow_range=False,
         quantize_weight_zero_point=False,
         weight_quant_format='int',
+        name_blacklist=['lm_head', 'embed_out'],
         input_bit_width=None,
         input_quant_format='int',
         input_scale_precision='float_scale',
         input_scale_type='static',
         input_param_method='stats',
         input_quant_type='asym',
-        kv_quant_type=None,
-        kv_quant_granularity=None,
         input_quant_granularity='per_tensor',
         input_group_size=64,
         quantize_input_zero_point=False,
-        scale_rounding_func_type=None,
-        quant_attn_mode='mha',
+        quantize_embedding=False,
         weight_kwargs={'beta': 1.0},
         device=next(model.parameters()).device,
         scaling_min_val=1e-4)
-    (linear_input_quant, weight_quant, input_quant, q_scaled_quant,
-     k_transposed_quant, v_quant, attn_output_weights_quant) = quantizers
-    layer_map = call_with_supported_kwargs(
-        generate_quant_maps,
-        linear_input_quant=linear_input_quant,
-        weight_quant=weight_quant,
-        input_quant=input_quant,
-        q_scaled_quant=q_scaled_quant,
-        k_transposed_quant=k_transposed_quant,
-        v_quant=v_quant,
-        attn_output_weights_quant=attn_output_weights_quant,
-        dtype=dtype,
-        device=next(model.parameters()).device,
-        input_quant_format='int',
-        quantize_embedding=False)
-    model = layerwise_quantize(
-        model=model, compute_layer_map=layer_map, name_blacklist=['lm_head', 'embed_out'])
     model.tie_weights()
     return model.eval()
 
