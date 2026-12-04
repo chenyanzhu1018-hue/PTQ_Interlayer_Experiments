@@ -1,0 +1,39 @@
+experiment:
+  name: experiment1_qwen3_1_7b
+  output_dir: results/experiment1
+  methods: [fp16, rtn, gptq, gptaq, qronos]
+  bit_widths: [4, 3, 2]
+  repetitions: 1
+
+model:
+  id: Qwen/Qwen3-1.7B-Base
+  dtype: float16
+
+data:
+  name: wikitext2
+  calibration_split: train
+  evaluation_split: test
+  calibration_samples: 32
+  sequence_length: 512
+  seed: 42
+
+quantization:
+  group_size: 128
+  granularity: per_group
+  symmetric: true
+  activation_bit_width: null
+  activation_order: true
+  block_name: model.layers
+
+algorithms:
+  gptq:
+    percdamp: 0.01
+  gptaq:
+    percdamp: 0.01
+    alpha: 0.25
+  qronos:
+    percdamp: 1.0e-6
+
+measurement:
+  profile_phases: true
+  skip_existing: true
