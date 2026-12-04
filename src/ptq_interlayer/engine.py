@@ -1,7 +1,9 @@
 """Self-contained W-only LLM PTQ backend for the graduation experiments."""
 
 import argparse
+import inspect
 import time
+import warnings
 
 import torch
 from transformers import AutoModelForCausalLM
@@ -23,6 +25,22 @@ from ptq_interlayer.evaluate import perplexity
 from ptq_interlayer.measurement import summarize_profile
 from ptq_interlayer.measurement import synchronize_cuda
 from ptq_interlayer.measurement import write_json
+
+
+def call_with_supported_kwargs(function, **kwargs):
+    """Call a version-varying Brevitas helper with supported keyword arguments."""
+    signature = inspect.signature(function)
+    if any(parameter.kind == inspect.Parameter.VAR_KEYWORD
+           for parameter in signature.parameters.values()):
+        return function(**kwargs)
+    supported = {name: value for name, value in kwargs.items()
+                 if name in signature.parameters}
+    ignored = sorted(set(kwargs) - set(supported))
+    if ignored:
+        warnings.warn(
+            f'{function.__name__} from the installed Brevitas version does not support '
+            f'these optional arguments; ignoring them: {", ".join(ignored)}')
+    return function(**supported)
 
 
 def create_parser():
@@ -56,7 +74,8 @@ def create_parser():
 
 
 def build_quantized_model(model, args, dtype):
-    quantizers = generate_quantizers(
+    quantizers = call_with_supported_kwargs(
+        generate_quantizers,
         dtype=dtype,
         weight_bit_width=args.weight_bit_width,
         weight_param_method='stats',
@@ -86,7 +105,8 @@ def build_quantized_model(model, args, dtype):
         scaling_min_val=1e-4)
     (linear_input_quant, weight_quant, input_quant, q_scaled_quant,
      k_transposed_quant, v_quant, attn_output_weights_quant) = quantizers
-    layer_map = generate_quant_maps(
+    layer_map = call_with_supported_kwargs(
+        generate_quant_maps,
         linear_input_quant=linear_input_quant,
         weight_quant=weight_quant,
         input_quant=input_quant,
