@@ -11,6 +11,9 @@ class TinyModel(nn.Module):
         super().__init__()
         self.proj = nn.Linear(16, 16)
 
+    def forward(self, inputs):
+        return self.proj(inputs)
+
     def tie_weights(self):
         pass
 
