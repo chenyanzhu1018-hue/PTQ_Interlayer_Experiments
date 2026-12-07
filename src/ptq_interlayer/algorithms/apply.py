@@ -36,18 +36,25 @@ def _model_device(model):
     Prefer the accelerate execution-device hook when available, otherwise use
     the device of the first model parameter or buffer.
     """
-    if hasattr(model, '_hf_hook'):
-        return model._hf_hook.execution_device
+    hook = getattr(model, '_hf_hook', None)
+    if hook is not None and getattr(hook, 'execution_device', None) is not None:
+        return hook.execution_device
 
     for parameter in model.parameters():
-        if parameter is not None:
-            return parameter.device
+        return parameter.device
 
     for buffer in model.buffers():
-        if buffer is not None:
-            return buffer.device
+        return buffer.device
 
     return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+
+def _move_cached_inputs(cached_args, cached_kwargs, device):
+    """Move cached inputs to a block's device without mutating CPU caches."""
+    return (
+        [send_to_device(args, device) for args in cached_args],
+        [send_to_device(kwargs, device) for kwargs in cached_kwargs],
+    )
 
 
 def _gpxq_block_optimization_callback(block, gpxq, cached_args, cached_kwargs, update_kwargs):
@@ -71,88 +78,112 @@ def block_optimization(
     cache_state = model.config.use_cache
     model.config.use_cache = False
     blocks = recurse_getattr(model, block_name)
+    if len(blocks) == 0:
+        model.config.use_cache = cache_state
+        raise ValueError(f'No transformer blocks found at {block_name!r}.')
+
     first_block = blocks[0]
     cached_args, cached_kwargs = [], []
     profile = {}
+    quantization_disabled = False
+    return_quant_tensor_state = None
+    active_hook = None
 
-    # Intercept input to first block
+    def disable_activation_quantization():
+        nonlocal quantization_disabled, return_quant_tensor_state
+        if not context_manager_kwargs.get('use_quant_activations', True):
+            return_quant_tensor_state = disable_return_quant_tensor(model)
+            disable_quant_inference.disable_act_quantization(model, is_training=model.training)
+            disable_quant_inference.disable_bias_quantization(model, is_training=model.training)
+            quantization_disabled = True
+
+    def restore_activation_quantization():
+        nonlocal quantization_disabled
+        if quantization_disabled:
+            disable_quant_inference.enable_act_quantization(model, is_training=model.training)
+            disable_quant_inference.enable_bias_quantization(model, is_training=model.training)
+            restore_return_quant_tensor(model, return_quant_tensor_state)
+            quantization_disabled = False
+
     def intercept_input(module, args, kwargs):
-        args = send_to_device(args, 'cpu')
-        kwargs = send_to_device(kwargs, 'cpu')
-        cached_args.append(args)
-        cached_kwargs.append(kwargs)
+        cached_args.append(send_to_device(args, 'cpu'))
+        cached_kwargs.append(send_to_device(kwargs, 'cpu'))
         raise StopFwdException
 
-    # Intercept output from block N-1 to set it as input to block N
     def intercept_output(module, args, kwargs, output):
-        if isinstance(output, tuple):
-            output = output[0]
-        output = send_to_device(output, 'cpu')
-        cached_args.append((output,))
-        cached_kwargs.append({})
+        # The next transformer block receives the prior block's hidden state,
+        # while masks/position embeddings and other auxiliary inputs are shared.
+        hidden_states = output[0] if isinstance(output, tuple) else output
+        next_args = (send_to_device(hidden_states, 'cpu'), *send_to_device(args[1:], 'cpu'))
+        next_kwargs = dict(kwargs)
+        # Avoid passing hidden_states twice if the model invoked this block by
+        # keyword; the newly produced hidden state is supplied positionally.
+        next_kwargs.pop('hidden_states', None)
+        cached_args.append(next_args)
+        cached_kwargs.append(send_to_device(next_kwargs, 'cpu'))
         raise StopFwdException
 
-    # Collect input to first block
-    if not context_manager_kwargs.get('use_quant_activations', True):
-        return_quant_tensor_state = disable_return_quant_tensor(model)
-        disable_quant_inference.disable_act_quantization(model, is_training=model.training)
-        disable_quant_inference.disable_bias_quantization(model, is_training=model.training)
+    try:
+        disable_activation_quantization()
+        active_hook = first_block.register_forward_pre_hook(intercept_input, with_kwargs=True)
+        for inps in dataloader:
+            try:
+                model(**inps)
+            except StopFwdException:
+                pass
+        active_hook.remove()
+        active_hook = None
+        restore_activation_quantization()
 
-    hook = first_block.register_forward_pre_hook(intercept_input, with_kwargs=True)
-    for inps in dataloader:
-        try:
-            model(**inps)
-        except StopFwdException:
-            pass
-    hook.remove()
+        if not cached_args:
+            raise ValueError('Calibration dataloader produced no transformer-block inputs.')
+        if len(cached_args) != len(cached_kwargs):
+            raise RuntimeError('Cached positional and keyword inputs are misaligned.')
 
-    if not context_manager_kwargs.get('use_quant_activations', True):
-        disable_quant_inference.enable_act_quantization(model, is_training=model.training)
-        disable_quant_inference.enable_bias_quantization(model, is_training=model.training)
-        restore_return_quant_tensor(model, return_quant_tensor_state)
+        for index, block in tqdm(enumerate(blocks), desc="Blocks", total=len(blocks)):
+            block_device = _model_device(block)
+            with context_manager_func(block, **context_manager_kwargs) as gpxq:
+                _set_profile_enabled(gpxq, profile_enabled)
+                device_args, device_kwargs = _move_cached_inputs(
+                    cached_args, cached_kwargs, block_device)
+                block_optimization_callback(
+                    block, gpxq, device_args, device_kwargs, update_kwargs)
+                _merge_profile(profile, gpxq)
 
-    # Iterate through all the blocks
-    for index, block in tqdm(enumerate(blocks), desc="Blocks", total=len(blocks)):
-        block_device = _model_device(block)
-        with context_manager_func(block, **context_manager_kwargs) as gpxq:
-            _set_profile_enabled(gpxq, profile_enabled)
+            if index < len(blocks) - 1:
+                # Run the optimized block again on calibration inputs and cache
+                # its output as input to the next block.
+                past_cached_args = deepcopy(cached_args)
+                past_cached_kwargs = deepcopy(cached_kwargs)
+                cached_args, cached_kwargs = [], []
+                active_hook = block.register_forward_hook(
+                    intercept_output, with_kwargs=True)
 
-            for args, kwargs in zip(cached_args, cached_kwargs):
-                args = send_to_device(args, block_device)
-                kwargs = send_to_device(kwargs, block_device)
-
-            block_optimization_callback(block, gpxq, cached_args, cached_kwargs, update_kwargs)
-            _merge_profile(profile, gpxq)
-
-        if index < len(blocks) - 1:
-            # Once the block is done, we need to update the input to the next block
-            past_cached_args, past_cached_kwargs = deepcopy(cached_args), deepcopy(cached_kwargs)
-            cached_args, cached_kwargs = [], []
-            hook = block.register_forward_hook(intercept_output, with_kwargs=True)
-
-            if not context_manager_kwargs.get('use_quant_activations', True):
-                return_quant_tensor_state = disable_return_quant_tensor(model)
-                disable_quant_inference.disable_act_quantization(model, is_training=model.training)
-                disable_quant_inference.disable_bias_quantization(model, is_training=model.training)
-
-            for args, kwargs in zip(past_cached_args, past_cached_kwargs):
                 try:
-                    block_device = _model_device(block)
-                    args = send_to_device(args, block_device)
-                    kwargs = send_to_device(kwargs, block_device)
-                    block(*args, **kwargs)
-                except StopFwdException:
-                    pass
+                    disable_activation_quantization()
+                    device_args, device_kwargs = _move_cached_inputs(
+                        past_cached_args, past_cached_kwargs, block_device)
+                    for args, kwargs in zip(device_args, device_kwargs):
+                        try:
+                            block(*args, **kwargs)
+                        except StopFwdException:
+                            pass
+                finally:
+                    active_hook.remove()
+                    active_hook = None
+                    restore_activation_quantization()
 
-            if not context_manager_kwargs.get('use_quant_activations', True):
-                disable_quant_inference.enable_act_quantization(model, is_training=model.training)
-                disable_quant_inference.enable_bias_quantization(model, is_training=model.training)
-                restore_return_quant_tensor(model, return_quant_tensor_state)
+                if len(cached_args) != len(past_cached_args):
+                    raise RuntimeError(
+                        'Transformer block produced a different number of cached outputs '
+                        'than calibration inputs.')
 
-            hook.remove()
-    # Restore cache state
-    model.config.use_cache = cache_state
-    return profile
+        return profile
+    finally:
+        if active_hook is not None:
+            active_hook.remove()
+        restore_activation_quantization()
+        model.config.use_cache = cache_state
 
 
 @torch.no_grad()
