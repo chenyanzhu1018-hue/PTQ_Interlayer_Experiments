@@ -10,10 +10,12 @@ from transformers import AutoModelForCausalLM
 from transformers import AutoTokenizer
 
 from brevitas.export.inference.manager import quant_inference_mode
+from brevitas.graph.quantize import layerwise_quantize
 from brevitas.graph.utils import remove_weight_orig
 from brevitas_examples.common.accelerate_utils.accelerate import offload_model
 from brevitas_examples.common.accelerate_utils.accelerate import remove_hooks
-from brevitas_examples.common.generative.quantize import quantize_model
+from brevitas_examples.common.generative.quantize import generate_quant_maps
+from brevitas_examples.common.generative.quantize import generate_quantizers
 
 from ptq_interlayer.algorithms.apply import apply_gptaq
 from ptq_interlayer.algorithms.apply import apply_gptq
@@ -23,6 +25,17 @@ from ptq_interlayer.evaluate import perplexity
 from ptq_interlayer.measurement import summarize_profile
 from ptq_interlayer.measurement import synchronize_cuda
 from ptq_interlayer.measurement import write_json
+
+
+QUANTIZER_NAMES = (
+    'linear_input_quant',
+    'weight_quant',
+    'input_quant',
+    'q_scaled_quant',
+    'k_transposed_quant',
+    'v_quant',
+    'attn_output_weights_quant',
+)
 
 
 def call_with_supported_kwargs(function, **kwargs):
@@ -72,10 +85,14 @@ def create_parser():
 
 
 def build_quantized_model(model, args, dtype):
-    model = call_with_supported_kwargs(
-        quantize_model,
-        model=model,
-        dtype=dtype,
+    """Build quantized layers without the buggy Brevitas 0.13.4 convenience wrapper.
+
+    In Brevitas 0.13.4, ``generate_quantizers`` returns a dict. The installed
+    ``quantize_model`` helper unpacks that dict as a tuple, passing dictionary
+    keys such as ``'linear_input_quant'`` as quantizer values to QuantLinear.
+    Normalize the return value explicitly and construct the layer map ourselves.
+    """
+    quantizer_kwargs = dict(
         weight_bit_width=args.weight_bit_width,
         weight_param_method='stats',
         weight_scale_precision='float_scale',
@@ -84,7 +101,6 @@ def build_quantized_model(model, args, dtype):
         weight_group_size=args.weight_group_size,
         quantize_weight_zero_point=False,
         weight_quant_format='int',
-        name_blacklist=['lm_head', 'embed_out'],
         input_bit_width=None,
         input_quant_format='int',
         input_scale_precision='float_scale',
@@ -94,10 +110,27 @@ def build_quantized_model(model, args, dtype):
         input_quant_granularity='per_tensor',
         input_group_size=64,
         quantize_input_zero_point=False,
-        quantize_embedding=False,
         weight_kwargs={'beta': 1.0},
+        input_kwargs=None,
+        scaling_min_val=1e-4,
+    )
+    quantizers = call_with_supported_kwargs(generate_quantizers, **quantizer_kwargs)
+    if not isinstance(quantizers, dict):
+        # Older supported Brevitas releases may return the same values as a tuple.
+        quantizers = dict(zip(QUANTIZER_NAMES, quantizers))
+
+    layer_map = call_with_supported_kwargs(
+        generate_quant_maps,
+        **quantizers,
+        dtype=dtype,
         device=next(model.parameters()).device,
-        scaling_min_val=1e-4)
+        quantize_embedding=False,
+    )
+    model = layerwise_quantize(
+        model=model,
+        compute_layer_map=layer_map,
+        name_blacklist=['lm_head', 'embed_out'],
+    )
     model.tie_weights()
     return model.eval()
 
