@@ -30,11 +30,29 @@ def _merge_profile(profile, gpxq):
         profile['profiled_layers'] = profile.get('profiled_layers', 0) + 1
 
 
+def _model_device(model):
+    """Return the device used to execute the model.
+
+    Prefer the accelerate execution-device hook when available, otherwise use
+    the device of the first model parameter or buffer.
+    """
+    if hasattr(model, '_hf_hook'):
+        return model._hf_hook.execution_device
+
+    for parameter in model.parameters():
+        if parameter is not None:
+            return parameter.device
+
+    for buffer in model.buffers():
+        if buffer is not None:
+            return buffer.device
+
+    return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+
 def _gpxq_block_optimization_callback(block, gpxq, cached_args, cached_kwargs, update_kwargs):
     for _ in tqdm(range(gpxq.num_layers), desc="Layers", leave=False):
         for args, kwargs in zip(cached_args, cached_kwargs):
-            args = send_to_device(args, 'cuda')
-            kwargs = send_to_device(kwargs, 'cuda')
             block(*args, **kwargs)
         gpxq.update(**update_kwargs)
 
@@ -71,6 +89,7 @@ def block_optimization(
             output = output[0]
         output = send_to_device(output, 'cpu')
         cached_args.append((output,))
+        cached_kwargs.append({})
         raise StopFwdException
 
     # Collect input to first block
@@ -94,15 +113,21 @@ def block_optimization(
 
     # Iterate through all the blocks
     for index, block in tqdm(enumerate(blocks), desc="Blocks", total=len(blocks)):
+        block_device = _model_device(block)
         with context_manager_func(block, **context_manager_kwargs) as gpxq:
             _set_profile_enabled(gpxq, profile_enabled)
+
+            for args, kwargs in zip(cached_args, cached_kwargs):
+                args = send_to_device(args, block_device)
+                kwargs = send_to_device(kwargs, block_device)
+
             block_optimization_callback(block, gpxq, cached_args, cached_kwargs, update_kwargs)
             _merge_profile(profile, gpxq)
 
         if index < len(blocks) - 1:
             # Once the block is done, we need to update the input to the next block
             past_cached_args, past_cached_kwargs = deepcopy(cached_args), deepcopy(cached_kwargs)
-            cached_args = []
+            cached_args, cached_kwargs = [], []
             hook = block.register_forward_hook(intercept_output, with_kwargs=True)
 
             if not context_manager_kwargs.get('use_quant_activations', True):
@@ -112,8 +137,9 @@ def block_optimization(
 
             for args, kwargs in zip(past_cached_args, past_cached_kwargs):
                 try:
-                    args = send_to_device(args, 'cuda')
-                    kwargs = send_to_device(kwargs, 'cuda')
+                    block_device = _model_device(block)
+                    args = send_to_device(args, block_device)
+                    kwargs = send_to_device(kwargs, block_device)
                     block(*args, **kwargs)
                 except StopFwdException:
                     pass
